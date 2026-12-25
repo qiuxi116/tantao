@@ -644,8 +644,7 @@ jobs:
 
           cat > src/main/resources/pack.mcmeta << 'EOF'
           {
-            "pack": {
-              "description": "puredevour resources",
+            "pack": {"description": "puredevour resources",
               "pack_format": 34
             }
           }
