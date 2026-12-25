@@ -54,7 +54,7 @@ jobs:
               id 'net.neoforged.moddev' version '2.0.78'
           }
 
-          version = '1.0.5'
+          version = '1.1.2'
           group = 'com.example.puredevour'
           base { archivesName = 'puredevour' }
 
@@ -84,7 +84,7 @@ jobs:
           @Mod(PureDevourMod.MODID)
           public class PureDevourMod {
               public static final String MODID = "puredevour";
-              public static final String VERSION = "1.0.5";
+              public static final String VERSION = "1.1.2";
 
               public PureDevourMod() {
                   System.out.println("[PureDevour] 模组已加载，版本 " + VERSION);
@@ -92,43 +92,21 @@ jobs:
           }
           EOF
 
-          cat > src/main/java/com/example/puredevour/DevourProtection.java << 'EOF'
-          package com.example.puredevour;
-
-          import net.minecraft.world.entity.projectile.EvokerFangs;
-          import net.neoforged.bus.api.SubscribeEvent;
-          import net.neoforged.fml.common.EventBusSubscriber;
-          import net.neoforged.neoforge.event.entity.living.LivingIncomingDamageEvent;
-
-          @EventBusSubscriber(modid = PureDevourMod.MODID)
-          public class DevourProtection {
-              @SubscribeEvent
-              public static void onIncomingDamage(LivingIncomingDamageEvent event) {
-                  if (event.getSource().getDirectEntity() instanceof EvokerFangs fangs) {
-                      if (fangs.getPersistentData().getBoolean("PureDevourFangs")) {
-                          event.setCanceled(true);
-                      }
-                  }
-              }
-          }
-          EOF
-
           cat > src/main/java/com/example/puredevour/DevourManager.java << 'EOF'
           package com.example.puredevour;
 
-          import net.minecraft.core.particles.ParticleTypes;
           import net.minecraft.server.MinecraftServer;
           import net.minecraft.server.level.ServerLevel;
           import net.minecraft.server.level.ServerPlayer;
           import net.minecraft.sounds.SoundEvents;
           import net.minecraft.sounds.SoundSource;
-          import net.minecraft.util.Mth;
           import net.minecraft.world.effect.MobEffectInstance;
           import net.minecraft.world.effect.MobEffects;
           import net.minecraft.world.entity.LivingEntity;
           import net.minecraft.world.entity.Mob;
+          import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
+          import net.minecraft.world.entity.boss.wither.WitherBoss;
           import net.minecraft.world.entity.player.Player;
-          import net.minecraft.world.entity.projectile.EvokerFangs;
           import net.minecraft.world.level.ClipContext;
           import net.minecraft.world.phys.AABB;
           import net.minecraft.world.phys.BlockHitResult;
@@ -136,8 +114,8 @@ jobs:
           import net.minecraft.world.phys.Vec3;
           import net.neoforged.bus.api.SubscribeEvent;
           import net.neoforged.fml.common.EventBusSubscriber;
-          import net.neoforged.neoforge.network.PacketDistributor;
           import net.neoforged.neoforge.event.tick.ServerTickEvent;
+          import net.neoforged.neoforge.network.PacketDistributor;
           import net.neoforged.neoforge.server.ServerLifecycleHooks;
 
           import java.util.HashMap;
@@ -147,6 +125,13 @@ jobs:
 
           @EventBusSubscriber(modid = PureDevourMod.MODID)
           public class DevourManager {
+
+              // 时间轴（刻）：0~14 黑洞长大 -> 14 吞噬 -> 客户端 16 起缩小 -> 36 消失
+              // 全程 36 刻 = 1.8 秒，不超过 2 秒
+              public static final int GROW_TICKS = 14;
+              public static final int DEVOUR_TICK = 14;
+              public static final int TOTAL_TICKS = 36;
+
               private static final Map<UUID, ActiveDevour> ACTIVE = new HashMap<>();
               private static final Map<UUID, Long> COOLDOWN = new HashMap<>();
 
@@ -167,39 +152,41 @@ jobs:
 
                   LivingEntity target = findTarget(player, 8.0D);
                   if (target == null) return;
+                  if (isBoss(target)) return;
 
+                  // 锁定：技能期间不能移动、不能攻击
+                  freeze(target);
+
+                  target.addEffect(new MobEffectInstance(MobEffects.MOVEMENT_SLOWDOWN, 20, 4, false, true, true));
+                  target.addEffect(new MobEffectInstance(MobEffects.BLINDNESS, 20, 0, false, true, true));
+
+                  // 黑洞从目标中心长出，要能完全包住整个碰撞箱：取碰撞箱外接球的半径，再留 6% 余量
+                  double w = target.getBbWidth();
+                  double h = target.getBbHeight();
+                  float radius = (float) (0.5D * Math.sqrt(2.0D * w * w + h * h) * 1.06D);
+
+                  ServerLevel level = player.serverLevel();
+                  level.playSound(null, target.getX(), target.getY(), target.getZ(),
+                      SoundEvents.EVOKER_PREPARE_ATTACK, SoundSource.PLAYERS, 1.0F, 1.0F);
+
+                  // 纯客户端渲染：只把位置和大小发给追这个目标的玩家，世界不生成任何实体
+                  PacketDistributor.sendToPlayersTrackingEntity(target,
+                      new DevourNetwork.BlackHoleFx(target.getX(), target.getY() + h * 0.5D, target.getZ(), radius));
+
+                  ACTIVE.put(pid, new ActiveDevour(pid, target.getUUID()));
+                  setCooldown(player, 1800L);
+              }
+
+              private static void freeze(LivingEntity target) {
                   target.setNoGravity(true);
                   if (target instanceof Mob mob) {
                       mob.setNoAi(true);
                   }
                   target.setDeltaMovement(Vec3.ZERO);
-                  // 被尖牙锁定后 1 秒缓慢 5（amplifier 4 即等级 V，20 tick = 1 秒），同时 1 秒失明
-                  target.addEffect(new MobEffectInstance(MobEffects.MOVEMENT_SLOWDOWN, 20, 4, false, true, true));
-                  target.addEffect(new MobEffectInstance(MobEffects.BLINDNESS, 20, 0, false, true, true));
+              }
 
-                  ServerLevel level = player.serverLevel();
-                  EvokerFangs fangs = new EvokerFangs(
-                      level,
-                      target.getX(),
-                      target.getY(),
-                      target.getZ(),
-                      target.getYRot(),
-                      0,
-                      player
-                  );
-                  fangs.getPersistentData().putBoolean("PureDevourFangs", true);
-                  level.addFreshEntity(fangs);
-                  // 把被锁定生物的体型发给客户端，客户端按尖牙模型的实际大小算缩放倍率
-                  PacketDistributor.sendToPlayersTrackingEntity(fangs,
-                      new DevourNetwork.FangsSize(fangs.getId(), target.getBbWidth(), target.getBbHeight()));
-                  System.out.println("[PureDevour] 锁定 " + target.getName().getString() + "，目标体型 "
-                      + target.getBbWidth() + " x " + target.getBbHeight() + "，尖牙 id " + fangs.getId());
-
-                  level.playSound(null, target.getX(), target.getY(), target.getZ(),
-                      SoundEvents.EVOKER_PREPARE_ATTACK, SoundSource.PLAYERS, 1.0F, 1.0F);
-
-                  ACTIVE.put(pid, new ActiveDevour(pid, target.getUUID()));
-                  setCooldown(player, 1800L);
+              private static boolean isBoss(LivingEntity entity) {
+                  return entity instanceof EnderDragon || entity instanceof WitherBoss;
               }
 
               private static LivingEntity findTarget(ServerPlayer player, double maxRange) {
@@ -280,39 +267,27 @@ jobs:
                           continue;
                       }
 
-                      target.setNoGravity(true);
-                      if (target instanceof Mob mob) {
-                          mob.setNoAi(true);
-                      }
-                      target.setDeltaMovement(Vec3.ZERO);
-
                       ad.ticks++;
 
-                      if (ad.ticks >= 20) {
-                          Vec3 pos = target.position();
-
-                          restoreAfterDevour(player);
-
-                          level.sendParticles(ParticleTypes.HEART, pos.x, pos.y + target.getBbHeight() * 0.5D, pos.z,
-                              8, 0.3D, 0.3D, 0.3D, 0.1D);
-                          level.sendParticles(ParticleTypes.CRIT, pos.x, pos.y + target.getBbHeight() * 0.5D, pos.z,
-                              12, 0.3D, 0.3D, 0.3D, 0.15D);
-                          level.sendParticles(ParticleTypes.POOF, pos.x, pos.y + 0.2D, pos.z,
-                              8, 0.25D, 0.2D, 0.25D, 0.05D);
-
-                          level.playSound(null, pos.x, pos.y, pos.z,
-                              SoundEvents.EVOKER_FANGS_ATTACK, SoundSource.PLAYERS, 1.0F, 1.0F);
-                          level.playSound(null, player.getX(), player.getY(), player.getZ(),
-                              SoundEvents.GENERIC_EAT, SoundSource.PLAYERS, 1.0F, 0.8F);
-                          level.playSound(null, player.getX(), player.getY(), player.getZ(),
-                              SoundEvents.PLAYER_BURP, SoundSource.PLAYERS, 0.8F, 1.0F);
-
-                          target.stopRiding();
-                          target.ejectPassengers();
-                          target.discard();
-
-                          it.remove();
+                      if (ad.ticks < DEVOUR_TICK) {
+                          freeze(target);
+                          continue;
                       }
+
+                      // 黑洞已经涨到能完全包住目标，这一刻就是“吞噬”
+                      Vec3 pos = target.position().add(0.0D, target.getBbHeight() * 0.5D, 0.0D);
+
+                      restoreAfterDevour(player);
+
+
+                      level.playSound(null, player.getX(), player.getY(), player.getZ(),
+                          SoundEvents.PLAYER_BURP, SoundSource.PLAYERS, 0.8F, 1.0F);
+
+                      target.stopRiding();
+                      target.ejectPassengers();
+                      target.discard();
+
+                      it.remove();
                   }
               }
 
@@ -347,6 +322,175 @@ jobs:
                   }
               }
           }
+          EOF
+
+          cat > src/main/java/com/example/puredevour/client/ClientBlackHoles.java << 'EOF'
+          package com.example.puredevour.client;
+
+          import net.minecraft.client.Minecraft;
+
+          import java.util.List;
+          import java.util.concurrent.CopyOnWriteArrayList;
+
+          public final class ClientBlackHoles {
+
+              // 与服务端同一套时间轴：0~14 长大，14~16 保持，16~36 缩小
+              public static final int GROW_TICKS = 14;
+              public static final int SHRINK_START = 16;
+              public static final int TOTAL_TICKS = 36;
+
+              public static final class Hole {
+                  public final double x;
+                  public final double y;
+                  public final double z;
+                  public final float radius;
+                  public final long startTick;
+
+                  Hole(double x, double y, double z, float radius, long startTick) {
+                      this.x = x;
+                      this.y = y;
+                      this.z = z;
+                      this.radius = radius;
+                      this.startTick = startTick;
+                  }
+
+                  // t 是自出现起经过的刻数（可带小数），返回这一刻的半径
+                  public float radiusAt(float t) {
+                      if (t < 0.0F || t >= TOTAL_TICKS) return 0.0F;
+                      if (t <= GROW_TICKS) {
+                          float p = t / (float) GROW_TICKS;
+                          float e = 1.0F - (1.0F - p) * (1.0F - p);
+                          return radius * e;
+                      }
+                      if (t <= SHRINK_START) {
+                          return radius;
+                      }
+                      float q = (t - SHRINK_START) / (float) (TOTAL_TICKS - SHRINK_START);
+                      float e = (1.0F - q) * (1.0F - q);
+                      return radius * e;
+                  }
+              }
+
+              private static final List<Hole> HOLES = new CopyOnWriteArrayList<>();
+
+              private ClientBlackHoles() {}
+
+              public static void add(double x, double y, double z, float radius) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (mc.level == null) return;
+                  HOLES.add(new Hole(x, y, z, radius, mc.level.getGameTime()));
+              }
+
+              public static List<Hole> all() {
+                  return HOLES;
+              }
+
+              public static void cleanup(long now) {
+                  HOLES.removeIf(h -> now - h.startTick >= TOTAL_TICKS);
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/example/puredevour/client/BlackHoleRenderer.java << 'EOF'
+          package com.example.puredevour.client;
+
+          import com.example.puredevour.PureDevourMod;
+          import com.mojang.blaze3d.vertex.PoseStack;
+          import com.mojang.blaze3d.vertex.VertexConsumer;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.renderer.MultiBufferSource;
+          import net.minecraft.client.renderer.RenderType;
+          import net.minecraft.client.renderer.texture.OverlayTexture;
+          import net.minecraft.resources.ResourceLocation;
+          import net.minecraft.world.phys.Vec3;
+          import net.neoforged.api.distmarker.Dist;
+          import net.neoforged.bus.api.SubscribeEvent;
+          import net.neoforged.fml.common.EventBusSubscriber;
+          import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
+
+          import java.util.List;
+
+          @EventBusSubscriber(modid = PureDevourMod.MODID, value = Dist.CLIENT)
+          public class BlackHoleRenderer {
+
+              // 用原版黑混凝土贴图当黑球贴图，不改任何资源文件
+              private static final ResourceLocation TEX = ResourceLocation.withDefaultNamespace("textures/block/black_concrete.png");
+              private static final int SEG_U = 24;
+              private static final int SEG_V = 12;
+              private static final int FULL_BRIGHT = 0xF000F0;
+
+              @SubscribeEvent
+              public static void onRenderStage(RenderLevelStageEvent event) {
+                  if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) return;
+
+                  Minecraft mc = Minecraft.getInstance();
+                  if (mc.level == null) return;
+
+                  List<ClientBlackHoles.Hole> holes = ClientBlackHoles.all();
+                  if (holes.isEmpty()) return;
+
+                  float partial = event.getPartialTick();
+                  long gameTime = mc.level.getGameTime();
+                  Vec3 cam = event.getCamera().getPosition();
+                  PoseStack pose = event.getPoseStack();
+
+                  MultiBufferSource.BufferSource buffers = mc.renderBuffers().bufferSource();
+                  RenderType solid = RenderType.entitySolid(TEX);
+                  RenderType glint = RenderType.entityGlint();
+
+                  for (ClientBlackHoles.Hole hole : holes) {
+                      float t = (gameTime - hole.startTick) + partial;
+                      float r = hole.radiusAt(t);
+                      if (r <= 0.0F) continue;
+
+                      pose.pushPose();
+                      pose.translate(hole.x - cam.x, hole.y - cam.y, hole.z - cam.z);
+
+                      // 第一层：纯黑球体
+                      drawSphere(pose, buffers.getBuffer(solid), r);
+                      buffers.endBatch(solid);
+
+                      // 第二层：同一位置同一大小再画一遍，用附魔光渲染类型，得到紫色光壳
+                      drawSphere(pose, buffers.getBuffer(glint), r);
+                      buffers.endBatch(glint);
+
+                      pose.popPose();
+                  }
+
+                  ClientBlackHoles.cleanup(gameTime);
+              }
+
+              private static void drawSphere(PoseStack pose, VertexConsumer vc, float radius) {
+                  PoseStack.Pose p = pose.last();
+                  for (int i = 0; i < SEG_V; i++) {
+                      float v0 = (float) i / SEG_V;
+                      float v1 = (float) (i + 1) / SEG_V;
+                      float phi0 = (float) (Math.PI * (v0 - 0.5));
+                      float phi1 = (float) (Math.PI * (v1 - 0.5));
+                      for (int j = 0; j < SEG_U; j++) {
+                          float u0 = (float) j / SEG_U;
+                          float u1 = (float) (j + 1) / SEG_U;
+                          float th0 = (float) (Math.PI * 2.0 * u0);
+                          float th1 = (float) (Math.PI * 2.0 * u1);
+                          vertex(vc, p, radius, phi0, th0, u0, v0);
+                          vertex(vc, p, radius, phi1, th0, u0, v1);
+                          vertex(vc, p, radius, phi1, th1, u1, v1);
+                          vertex(vc, p, radius, phi0, th1, u1, v0);
+                      }
+                  }
+              }
+
+              private static void vertex(VertexConsumer vc, PoseStack.Pose p, float radius, float phi, float theta, float u, float v) {
+                  float nx = (float) (Math.cos(phi) * Math.cos(theta));
+                  float ny = (float) Math.sin(phi);
+                  float nz = (float) (Math.cos(phi) * Math.sin(theta));
+                  vc.addVertex(p, nx * radius, ny * radius, nz * radius)
+                      .setColor(1.0F, 1.0F, 1.0F, 1.0F)
+                      .setUv(u, v)
+                      .setOverlay(OverlayTexture.NO_OVERLAY)
+                      .setLight(FULL_BRIGHT)
+                      .setNormal(p, nx, ny, nz);
+            ｝}
           EOF
 
           cat > src/main/java/com/example/puredevour/client/KeyBindings.java << 'EOF'
@@ -439,16 +583,17 @@ jobs:
           @EventBusSubscriber(modid = PureDevourMod.MODID, bus = EventBusSubscriber.Bus.MOD)
           public class DevourNetwork {
 
-              // 服务器发给客户端：某个尖牙这次要包住多大的生物
-              public record FangsSize(int entityId, float targetWidth, float targetHeight) implements CustomPacketPayload {
-                  public static final CustomPacketPayload.Type<FangsSize> TYPE =
-                      new CustomPacketPayload.Type<>(ResourceLocation.fromNamespaceAndPath(PureDevourMod.MODID, "fangs_size"));
+              // 服务器发给客户端：在某点生成一个多大半径的黑洞（纯特效，没有实体）
+              public record BlackHoleFx(double x, double y, double z, float radius) implements CustomPacketPayload {
+                  public static final CustomPacketPayload.Type<BlackHoleFx> TYPE =
+                      new CustomPacketPayload.Type<>(ResourceLocation.fromNamespaceAndPath(PureDevourMod.MODID, "black_hole_fx"));
 
-                  public static final StreamCodec<RegistryFriendlyByteBuf, FangsSize> STREAM_CODEC = StreamCodec.composite(
-                      ByteBufCodecs.VAR_INT, FangsSize::entityId,
-                      ByteBufCodecs.FLOAT, FangsSize::targetWidth,
-                      ByteBufCodecs.FLOAT, FangsSize::targetHeight,
-                      FangsSize::new
+                  public static final StreamCodec<RegistryFriendlyByteBuf, BlackHoleFx> STREAM_CODEC = StreamCodec.composite(
+                      ByteBufCodecs.DOUBLE, BlackHoleFx::x,
+                      ByteBufCodecs.DOUBLE, BlackHoleFx::y,
+                      ByteBufCodecs.DOUBLE, BlackHoleFx::z,
+                      ByteBufCodecs.FLOAT, BlackHoleFx::radius,
+                      BlackHoleFx::new
                   );
 
                   @Override
@@ -460,171 +605,12 @@ jobs:
               @SubscribeEvent
               public static void register(RegisterPayloadHandlersEvent event) {
                   PayloadRegistrar registrar = event.registrar("1");
-                  registrar.playToClient(FangsSize.TYPE, FangsSize.STREAM_CODEC, DevourNetwork::handle);
+                  registrar.playToClient(BlackHoleFx.TYPE, BlackHoleFx.STREAM_CODEC, DevourNetwork::handle);
               }
 
-              private static void handle(FangsSize payload, IPayloadContext context) {
-                  context.enqueueWork(() -> {
-                      com.example.puredevour.client.ClientFangsSize.put(payload.entityId(), payload.targetWidth(), payload.targetHeight());
-                      System.out.println("[PureDevour] 客户端收到尖牙体型 id=" + payload.entityId()
-                          + " -> " + payload.targetWidth() + " x " + payload.targetHeight());
-                  });
-              }
-          }
-          EOF
-
-          cat > src/main/java/com/example/puredevour/client/ClientFangsSize.java << 'EOF'
-          package com.example.puredevour.client;
-
-          import java.util.Map;
-          import java.util.concurrent.ConcurrentHashMap;
-
-          public class ClientFangsSize {
-              // 按实体 id 存：服务器发来的包可能比实体生成包先到，所以不能等实体出现再存
-              private static final Map<Integer, float[]> SIZES = new ConcurrentHashMap<>();
-
-              public static void put(int entityId, float width, float height) {
-                  SIZES.put(entityId, new float[]{width, height});
-              }
-
-              public static float[] get(int entityId) {
-                  return SIZES.get(entityId);
-              }
-          }
-          EOF
-
-          cat > src/main/java/com/example/puredevour/client/ScaledFangsRenderer.java << 'EOF'
-          package com.example.puredevour.client;
-
-          import com.mojang.blaze3d.vertex.PoseStack;
-          import net.minecraft.client.model.EvokerFangsModel;
-          import net.minecraft.client.model.geom.ModelLayers;
-          import net.minecraft.client.model.geom.ModelPart;
-          import net.minecraft.client.renderer.MultiBufferSource;
-          import net.minecraft.client.renderer.entity.EntityRendererProvider;
-          import net.minecraft.client.renderer.entity.EvokerFangsRenderer;
-          import net.minecraft.util.Mth;
-          import net.minecraft.world.entity.projectile.EvokerFangs;
-          import org.joml.Matrix4f;
-          import org.joml.Vector4f;
-
-          import java.lang.reflect.Field;
-          import java.util.ArrayList;
-          import java.util.List;
-          import java.util.Map;
-
-          public class ScaledFangsRenderer extends EvokerFangsRenderer {
-
-              // 原版渲染器自己还会把尖牙模型再放大 2 倍
-              private static final float VANILLA_RENDER_SCALE = 2.0F;
-              // 包裹时额外留的余量，越大尖牙越宽松
-              private static final float MARGIN = 1.5F;
-
-              // 原版尖牙模型在渲染倍率 1 时的真实占地（宽, 高，单位格），启动时按模型几何量出来
-              private static volatile float[] baseSize;
-
-              public ScaledFangsRenderer(EntityRendererProvider.Context context) {
-                  super(context);
-                  if (baseSize == null) {
-                      baseSize = measureModelSize(context);
-                  }
-              }
-
-              @Override
-              public void render(EvokerFangs entity, float entityYaw, float partialTicks, PoseStack poseStack, MultiBufferSource buffer, int packedLight) {
-                  float scale = computeScale(entity);
-                  poseStack.pushPose();
-                  poseStack.scale(scale, scale, scale);
-                  super.render(entity, entityYaw, partialTicks, poseStack, buffer, packedLight);
-                  poseStack.popPose();
-              }
-
-              private static float computeScale(EvokerFangs entity) {
-                  float[] base = baseSize;
-                  float[] target = ClientFangsSize.get(entity.getId());
-                  float scale;
-                  if (target != null && base != null) {
-                      // 宽度、高度各算一遍所需倍率，取大的那个：水平和竖直方向都能把目标完整罩住
-                      scale = Math.max(target[0] / base[0], target[1] / base[1]) * MARGIN;
-                  } else {
-                      scale = entity.getPersistentData().getFloat("DevourScale");
-                      if (scale <= 0.0F) {
-                          scale = 1.0F;
-                      }
-                  }
-                  return Mth.clamp(scale, 0.6F, 64.0F);
-              }
-
-              // 量原版尖牙模型的包围盒（模型单位 16 像素 = 1 格），而不是只看实体的碰撞箱
-              private static float[] measureModelSize(EntityRendererProvider.Context context) {
-                  // 兜底值：约 1.25 格宽、1.75 格高（已包含原版 2 倍渲染缩放）
-                  float[] fallback = new float[]{1.25F, 1.75F};
-                  try {
-                      EvokerFangsModel<EvokerFangs> model = new EvokerFangsModel<>(context.bakeLayer(ModelLayers.EVOKER_FANGS));
-                      float[] box = new float[]{Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE};
-                      collectParts(model.root(), new PoseStack(), box);
-                      if (box[0] > box[3]) {
-                          return fallback;
-                      }
-                      float width = Math.max(box[3] - box[0], box[5] - box[2]) / 16.0F * VANILLA_RENDER_SCALE;
-                      float height = (box[4] - box[1]) / 16.0F * VANILLA_RENDER_SCALE;
-                      if (width <= 0.01F || height <= 0.01F) {
-                          return fallback;
-                      }
-                      return new float[]{width, height};
-                  } catch (Throwable t) {
-                      return fallback;
-                  }
-              }
-
-              private static void collectParts(ModelPart part, PoseStack pose, float[] box) throws Exception {
-                  pose.pushPose();
-                  part.translateAndRotate(pose);
-                  Matrix4f matrix = pose.last().pose();
-
-                  Field cubesField = ModelPart.class.getDeclaredField("cubes");
-                  cubesField.setAccessible(true);
-                  for (Object cubeObj : (List<?>) cubesField.get(part)) {
-                      ModelPart.Cube cube = (ModelPart.Cube) cubeObj;
-                      for (int i = 0; i < 8; i++) {
-                          float x = (i & 1) == 0 ? cube.minX : cube.maxX;
-                          float y = (i & 2) == 0 ? cube.minY : cube.maxY;
-                          float z = (i & 4) == 0 ? cube.minZ : cube.maxZ;
-                          Vector4f v = new Vector4f(x, y, z, 1.0F).mul(matrix);
-                          box[0] = Math.min(box[0], v.x);
-                          box[1] = Math.min(box[1], v.y);
-                          box[2] = Math.min(box[2], v.z);
-                          box[3] = Math.max(box[3], v.x);
-                          box[4] = Math.max(box[4], v.y);
-                          box[5] = Math.max(box[5], v.z);
-                      }
-                  }
-
-                  Field childrenField = ModelPart.class.getDeclaredField("children");
-                  childrenField.setAccessible(true);
-                  for (Object child : new ArrayList<>(((Map<?, ?>) childrenField.get(part)).values())) {
-                      collectParts((ModelPart) child, pose, box);
-                  }
-                  pose.popPose();
-              }
-          }
-          EOF
-
-          cat > src/main/java/com/example/puredevour/client/ClientSetup.java << 'EOF'
-          package com.example.puredevour.client;
-
-          import com.example.puredevour.PureDevourMod;
-          import net.minecraft.world.entity.EntityType;
-          import net.neoforged.api.distmarker.Dist;
-          import net.neoforged.bus.api.SubscribeEvent;
-          import net.neoforged.fml.common.EventBusSubscriber;
-          import net.neoforged.neoforge.client.event.EntityRenderersEvent;
-
-          @EventBusSubscriber(modid = PureDevourMod.MODID, value = Dist.CLIENT, bus = EventBusSubscriber.Bus.MOD)
-          public class ClientSetup {
-              @SubscribeEvent
-              public static void onRegisterRenderers(EntityRenderersEvent.RegisterRenderers event) {
-                  event.registerEntityRenderer(EntityType.EVOKER_FANGS, ScaledFangsRenderer::new);
+              private static void handle(BlackHoleFx payload, IPayloadContext context) {
+                  context.enqueueWork(() ->
+                      com.example.puredevour.client.ClientBlackHoles.add(payload.x(), payload.y(), payload.z(), payload.radius()));
               }
           }
           EOF
@@ -636,14 +622,14 @@ jobs:
 
           [[mods]]
           modId="puredevour"
-          version="1.0.5"
+          version="1.1.2"
           displayName="Pure Devour"
-          description='''8格准星召唤随体型缩放的幻魔者尖牙吞噬生物，回复3个鸡腿，饱食度满时转为等量饱和度，尖牙模型按目标体型等比放大到完全包裹目标并施加1秒缓慢5与1秒失明，不掉落物品。'''
+          description='''8格准星选中生物后，在其中心生成纯客户端渲染的黑洞并放大到完全包裹，随后吞噬并回复3个鸡腿（饱食度满时转为等量饱和度）；Boss免疫，技能期间目标无法移动与攻击。'''
 
           [[dependencies.puredevour]]
           modId="neoforge"
           type="required"
-          versionRange="[21.1.0,)"
+          versionRange="[21.1.2,)"
           ordering="NONE"
           side="BOTH"
 
