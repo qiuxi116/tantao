@@ -490,7 +490,8 @@ jobs:
                       .setOverlay(OverlayTexture.NO_OVERLAY)
                       .setLight(FULL_BRIGHT)
                       .setNormal(p, nx, ny, nz);
-            ｝}
+              }
+ }
           EOF
 
           cat > src/main/java/com/example/puredevour/client/KeyBindings.java << 'EOF'
