@@ -1,0 +1,469 @@
+name: Build Pure Devour JAR
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      - name: Generate Files and Build
+        run: |
+          rm -rf puredevour
+          mkdir -p puredevour/src/main/java/com/example/puredevour/client
+          mkdir -p puredevour/src/main/resources/META-INF
+          mkdir -p puredevour/src/main/resources/assets/puredevour/lang
+
+          cd puredevour
+
+          cat > settings.gradle << 'EOF'
+          pluginManagement {
+              repositories {
+                  mavenCentral()
+                  gradlePluginPortal()
+                  maven { url = 'https://maven.neoforged.net/releases' }
+              }
+          }
+          rootProject.name = 'puredevour'
+          EOF
+
+          cat > gradle.properties << 'EOF'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.daemon=false
+          EOF
+
+          cat > build.gradle << 'EOF'
+          plugins {
+              id 'java-library'
+              id 'net.neoforged.moddev' version '2.0.78'
+          }
+
+          version = '1.0.5'
+          group = 'com.example.puredevour'
+          base { archivesName = 'puredevour' }
+
+          java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+          repositories {
+              mavenCentral()
+          }
+
+          neoForge {
+              version = '21.1.268'
+              runs {
+                  client { client() }
+                  server { server() }
+              }
+              mods {
+                  puredevour { sourceSet sourceSets.main }
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/example/puredevour/PureDevourMod.java << 'EOF'
+          package com.example.puredevour;
+
+          import net.neoforged.fml.common.Mod;
+
+          @Mod(PureDevourMod.MODID)
+          public class PureDevourMod {
+              public static final String MODID = "puredevour";
+              public static final String VERSION = "1.0.5";
+
+              public PureDevourMod() {
+                  System.out.println("[PureDevour] 模组已加载，版本 " + VERSION);
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/example/puredevour/DevourProtection.java << 'EOF'
+          package com.example.puredevour;
+
+          import net.minecraft.world.entity.projectile.EvokerFangs;
+          import net.neoforged.bus.api.SubscribeEvent;
+          import net.neoforged.fml.common.EventBusSubscriber;
+          import net.neoforged.neoforge.event.entity.living.LivingIncomingDamageEvent;
+
+          @EventBusSubscriber(modid = PureDevourMod.MODID)
+          public class DevourProtection {
+              @SubscribeEvent
+              public static void onIncomingDamage(LivingIncomingDamageEvent event) {
+                  if (event.getSource().getDirectEntity() instanceof EvokerFangs fangs) {
+                      if (fangs.getPersistentData().getBoolean("PureDevourFangs")) {
+                          event.setCanceled(true);
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/example/puredevour/DevourManager.java << 'EOF'
+          package com.example.puredevour;
+
+          import net.minecraft.core.particles.ParticleTypes;
+          import net.minecraft.server.MinecraftServer;
+          import net.minecraft.server.level.ServerLevel;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.minecraft.sounds.SoundEvents;
+          import net.minecraft.sounds.SoundSource;
+          import net.minecraft.util.Mth;
+          import net.minecraft.world.effect.MobEffectInstance;
+          import net.minecraft.world.effect.MobEffects;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.entity.Mob;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.entity.projectile.EvokerFangs;
+          import net.minecraft.world.level.ClipContext;
+          import net.minecraft.world.phys.AABB;
+          import net.minecraft.world.phys.BlockHitResult;
+          import net.minecraft.world.phys.HitResult;
+          import net.minecraft.world.phys.Vec3;
+          import net.neoforged.bus.api.SubscribeEvent;
+          import net.neoforged.fml.common.EventBusSubscriber;
+          import net.neoforged.neoforge.network.PacketDistributor;
+          import net.neoforged.neoforge.event.tick.ServerTickEvent;
+          import net.neoforged.neoforge.server.ServerLifecycleHooks;
+
+          import java.util.HashMap;
+          import java.util.Iterator;
+          import java.util.Map;
+          import java.util.UUID;
+
+          @EventBusSubscriber(modid = PureDevourMod.MODID)
+          public class DevourManager {
+              private static final Map<UUID, ActiveDevour> ACTIVE = new HashMap<>();
+              private static final Map<UUID, Long> COOLDOWN = new HashMap<>();
+
+              private static class ActiveDevour {
+                  final UUID playerId;
+                  final UUID targetId;
+                  int ticks = 0;
+
+                  ActiveDevour(UUID playerId, UUID targetId) {
+                      this.playerId = playerId;
+                      this.targetId = targetId;
+                  }
+              }
+
+              public static void castDevour(ServerPlayer player) {
+                  UUID pid = player.getUUID();
+                  if (isCooling(player) || ACTIVE.containsKey(pid)) return;
+
+                  LivingEntity target = findTarget(player, 8.0D);
+                  if (target == null) return;
+
+                  target.setNoGravity(true);
+                  if (target instanceof Mob mob) {
+                      mob.setNoAi(true);
+                  }
+                  target.setDeltaMovement(Vec3.ZERO);
+                  // 被尖牙锁定后 1 秒缓慢 5（amplifier 4 即等级 V，20 tick = 1 秒），同时 1 秒失明
+                  target.addEffect(new MobEffectInstance(MobEffects.MOVEMENT_SLOWDOWN, 20, 4, false, true, true));
+                  target.addEffect(new MobEffectInstance(MobEffects.BLINDNESS, 20, 0, false, true, true));
+
+                  ServerLevel level = player.serverLevel();
+                  EvokerFangs fangs = new EvokerFangs(
+                      level,
+                      target.getX(),
+                      target.getY(),
+                      target.getZ(),
+                      target.getYRot(),
+                      0,
+                      player
+                  );
+                  fangs.getPersistentData().putBoolean("PureDevourFangs", true);
+                  level.addFreshEntity(fangs);
+                  // 把被锁定生物的体型发给客户端，客户端按尖牙模型的实际大小算缩放倍率
+                  PacketDistributor.sendToPlayersTrackingEntity(fangs,
+                      new DevourNetwork.FangsSize(fangs.getId(), target.getBbWidth(), target.getBbHeight()));
+                  System.out.println("[PureDevour] 锁定 " + target.getName().getString() + "，目标体型 "
+                      + target.getBbWidth() + " x " + target.getBbHeight() + "，尖牙 id " + fangs.getId());
+
+                  level.playSound(null, target.getX(), target.getY(), target.getZ(),
+                      SoundEvents.EVOKER_PREPARE_ATTACK, SoundSource.PLAYERS, 1.0F, 1.0F);
+
+                  ACTIVE.put(pid, new ActiveDevour(pid, target.getUUID()));
+                  setCooldown(player, 1800L);
+              }
+
+              private static LivingEntity findTarget(ServerPlayer player, double maxRange) {
+                  Vec3 start = player.getEyePosition();
+                  Vec3 look = player.getLookAngle();
+                  Vec3 end = start.add(look.scale(maxRange));
+
+                  BlockHitResult blockHit = player.level().clip(new ClipContext(
+                      start, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player
+                  ));
+                  double maxDist = blockHit.getType() != HitResult.Type.MISS
+                      ? blockHit.getLocation().distanceTo(start)
+                      : maxRange;
+
+                  LivingEntity best = null;
+                  double bestDist = maxDist;
+
+                  var list = player.level().getEntitiesOfClass(
+                      LivingEntity.class,
+                      player.getBoundingBox().inflate(maxRange),
+                      e -> !(e instanceof Player) && e.isAlive()
+                  );
+
+                  for (LivingEntity e : list) {
+                      AABB box = e.getBoundingBox().inflate(Math.max(0.2D, e.getBbWidth() * 0.25D));
+                      var hit = box.clip(start, end);
+                      if (hit.isPresent()) {
+                          double dist = hit.get().distanceTo(start);
+                          if (dist <= maxRange && dist <= maxDist && dist < bestDist) {
+                              bestDist = dist;
+                              best = e;
+                          }
+                      } else if (box.contains(start) && bestDist > 0.0D) {
+                          bestDist = 0.0D;
+                          best = e;
+                      }
+                  }
+                  return best;
+              }
+
+              private static boolean isCooling(ServerPlayer player) {
+                  Long until = COOLDOWN.get(player.getUUID());
+                  return until != null && System.currentTimeMillis() < until;
+              }
+
+              private static void setCooldown(ServerPlayer player, long ms) {
+                  COOLDOWN.put(player.getUUID(), System.currentTimeMillis() + ms);
+              }
+
+              @SubscribeEvent
+              public static void onServerTick(ServerTickEvent.Post event) {
+                  if (ACTIVE.isEmpty()) return;
+                  MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
+                  if (server == null) return;
+
+                  Iterator<Map.Entry<UUID, ActiveDevour>> it = ACTIVE.entrySet().iterator();
+                  while (it.hasNext()) {
+                      Map.Entry<UUID, ActiveDevour> entry = it.next();
+                      ActiveDevour ad = entry.getValue();
+
+                      ServerPlayer player = server.getPlayerList().getPlayer(ad.playerId);
+                      if (player == null || !player.isAlive()) {
+                          unfreezeEntity(server, ad.targetId);
+                          it.remove();
+                          continue;
+                      }
+
+                      ServerLevel level = player.serverLevel();
+                      var entity = level.getEntity(ad.targetId);
+                      if (!(entity instanceof LivingEntity target) || !target.isAlive()) {
+                          it.remove();
+                          continue;
+                      }
+
+                      if (target.distanceTo(player) > 24.0D) {
+                          unfreezeEntity(server, ad.targetId);
+                          it.remove();
+                          continue;
+                      }
+
+                      target.setNoGravity(true);
+                      if (target instanceof Mob mob) {
+                          mob.setNoAi(true);
+                      }
+                      target.setDeltaMovement(Vec3.ZERO);
+
+                      ad.ticks++;
+
+                      if (ad.ticks >= 20) {
+                          Vec3 pos = target.position();
+
+                          restoreAfterDevour(player);
+
+                          level.sendParticles(ParticleTypes.HEART, pos.x, pos.y + target.getBbHeight() * 0.5D, pos.z,
+                              8, 0.3D, 0.3D, 0.3D, 0.1D);
+                          level.sendParticles(ParticleTypes.CRIT, pos.x, pos.y + target.getBbHeight() * 0.5D, pos.z,
+                              12, 0.3D, 0.3D, 0.3D, 0.15D);
+                          level.sendParticles(ParticleTypes.POOF, pos.x, pos.y + 0.2D, pos.z,
+                              8, 0.25D, 0.2D, 0.25D, 0.05D);
+
+                          level.playSound(null, pos.x, pos.y, pos.z,
+                              SoundEvents.EVOKER_FANGS_ATTACK, SoundSource.PLAYERS, 1.0F, 1.0F);
+                          level.playSound(null, player.getX(), player.getY(), player.getZ(),
+                              SoundEvents.GENERIC_EAT, SoundSource.PLAYERS, 1.0F, 0.8F);
+                          level.playSound(null, player.getX(), player.getY(), player.getZ(),
+                              SoundEvents.PLAYER_BURP, SoundSource.PLAYERS, 0.8F, 1.0F);
+
+                          target.stopRiding();
+                          target.ejectPassengers();
+                          target.discard();
+
+                          it.remove();
+                      }
+                  }
+              }
+
+              private static void restoreAfterDevour(ServerPlayer player) {
+                  // 每次吞噬固定回复 6 点饥饿值（3 个鸡腿）
+                  // 饥饿值已满时这 6 点加不进去，所以把没加进饥饿值的部分等量转成饱和度
+                  final int amount = 6;
+                  var food = player.getFoodData();
+
+                  int before = food.getFoodLevel();
+                  int after = Math.min(20, before + amount);
+                  int foodGain = after - before;
+                  food.setFoodLevel(after);
+
+                  int satGain = amount - foodGain;
+                  if (satGain > 0) {
+                      float newSat = Math.min(food.getSaturationLevel() + (float) satGain, (float) after);
+                      food.setSaturation(newSat);
+                  }
+              }
+
+              private static void unfreezeEntity(MinecraftServer server, UUID targetId) {
+                  for (ServerLevel level : server.getAllLevels()) {
+                      var entity = level.getEntity(targetId);
+                      if (entity instanceof LivingEntity target) {
+                          target.setNoGravity(false);
+                          if (target instanceof Mob mob) {
+                              mob.setNoAi(false);
+                          }
+                          return;
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/example/puredevour/client/KeyBindings.java << 'EOF'
+          package com.example.puredevour.client;
+
+          import com.example.puredevour.PureDevourMod;
+          import com.mojang.blaze3d.platform.InputConstants;
+          import net.minecraft.client.KeyMapping;
+          import net.neoforged.api.distmarker.Dist;
+          import net.neoforged.bus.api.SubscribeEvent;
+          import net.neoforged.fml.common.EventBusSubscriber;
+          import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
+          import org.lwjgl.glfw.GLFW;
+
+          public class KeyBindings {
+              public static final KeyMapping DEVOUR = new KeyMapping(
+                  "key.puredevour.devour",
+                  InputConstants.Type.KEYSYM,
+                  GLFW.GLFW_KEY_E,
+                  "key.categories.puredevour"
+              );
+
+              @EventBusSubscriber(modid = PureDevourMod.MODID, value = Dist.CLIENT)
+              public static class Register {
+                  @SubscribeEvent
+                  public static void onRegister(RegisterKeyMappingsEvent event) {
+                      event.register(DEVOUR);
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/example/puredevour/client/ClientEvents.java << 'EOF'
+          package com.example.puredevour.client;
+
+          import com.example.puredevour.DevourManager;
+          import com.example.puredevour.PureDevourMod;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.neoforged.api.distmarker.Dist;
+          import net.neoforged.bus.api.SubscribeEvent;
+          import net.neoforged.fml.common.EventBusSubscriber;
+          import net.neoforged.neoforge.client.event.ClientTickEvent;
+
+          import java.util.UUID;
+
+          @EventBusSubscriber(modid = PureDevourMod.MODID, value = Dist.CLIENT)
+          public class ClientEvents {
+              @SubscribeEvent
+              public static void onClientTick(ClientTickEvent.Post event) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (mc.player == null || mc.screen != null) return;
+                  if (mc.getSingleplayerServer() == null) return;
+
+                  while (KeyBindings.DEVOUR.consumeClick()) {
+                      runOnServer(mc, server -> {
+                          ServerPlayer sp = server.getPlayerList().getPlayer(mc.player.getUUID());
+                          if (sp != null) DevourManager.castDevour(sp);
+                      });
+                  }
+              }
+
+              private static void runOnServer(Minecraft mc, java.util.function.Consumer<net.minecraft.server.MinecraftServer> action) {
+                  var server = mc.getSingleplayerServer();
+                  if (server == null || mc.player == null) return;
+                  UUID uuid = mc.player.getUUID();
+                  server.execute(() -> {
+                      if (server.getPlayerList().getPlayer(uuid) != null) {
+                          action.accept(server);
+                      }
+                  });
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/example/puredevour/DevourNetwork.java << 'EOF'
+          package com.example.puredevour;
+
+          import net.minecraft.network.RegistryFriendlyByteBuf;
+          import net.minecraft.network.codec.ByteBufCodecs;
+          import net.minecraft.network.codec.StreamCodec;
+          import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+          import net.minecraft.resources.ResourceLocation;
+          import net.neoforged.bus.api.SubscribeEvent;
+          import net.neoforged.fml.common.EventBusSubscriber;
+          import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
+          import net.neoforged.neoforge.network.handling.IPayloadContext;
+          import net.neoforged.neoforge.network.registration.PayloadRegistrar;
+
+          @EventBusSubscriber(modid = PureDevourMod.MODID, bus = EventBusSubscriber.Bus.MOD)
+          public class DevourNetwork {
+
+              // 服务器发给客户端：某个尖牙这次要包住多大的生物
+              public record FangsSize(int entityId, float targetWidth, float targetHeight) implements CustomPacketPayload {
+                  public static final CustomPacketPayload.Type<FangsSize> TYPE =
+                      new CustomPacketPayload.Type<>(ResourceLocation.fromNamespaceAndPath(PureDevourMod.MODID, "fangs_size"));
+
+                  public static final StreamCodec<RegistryFriendlyByteBuf, FangsSize> STREAM_CODEC = StreamCodec.composite(
+                      ByteBufCodecs.VAR_INT, FangsSize::entityId,
+                      ByteBufCodecs.FLOAT, FangsSize::targetWidth,
+                      ByteBufCodecs.FLOAT, FangsSize::targetHeight,
+                      FangsSize::new
+                  );
+
+                  @Override
+                  public CustomPacketPayload.Type<? extends CustomPacketPayload> type() {
+                      return TYPE;
+                  }
+              }
+
+              @SubscribeEvent
+              public static void register(RegisterPayloadHandlersEvent event) {
+                  PayloadRegistrar registrar = event.registrar("1");
+                  registrar.playToClient(FangsSize.TYPE, FangsSize.STREAM_CODEC, DevourNetwork::handle);
+              }
+
+              private static void handle(FangsSize payload, IPayloadContext context) {
+                  context.enqueueWork(() -> {
+                      com.example.puredevour.client.ClientFangsSize.put(payload.entityId(), payload.targetWidth(), payload.targetHeight());
+                      System.out.println("[PureDevour] 客户端收到尖牙体型 id=" +
