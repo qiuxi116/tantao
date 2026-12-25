@@ -466,4 +466,222 @@ jobs:
               private static void handle(FangsSize payload, IPayloadContext context) {
                   context.enqueueWork(() -> {
                       com.example.puredevour.client.ClientFangsSize.put(payload.entityId(), payload.targetWidth(), payload.targetHeight());
-                      System.out.println("[PureDevour] 客户端收到尖牙体型 id=" +
+                      System.out.println("[PureDevour] 客户端收到尖牙体型 id=" + payload.entityId()
+                          + " -> " + payload.targetWidth() + " x " + payload.targetHeight());
+                  });
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/example/puredevour/client/ClientFangsSize.java << 'EOF'
+          package com.example.puredevour.client;
+
+          import java.util.Map;
+          import java.util.concurrent.ConcurrentHashMap;
+
+          public class ClientFangsSize {
+              // 按实体 id 存：服务器发来的包可能比实体生成包先到，所以不能等实体出现再存
+              private static final Map<Integer, float[]> SIZES = new ConcurrentHashMap<>();
+
+              public static void put(int entityId, float width, float height) {
+                  SIZES.put(entityId, new float[]{width, height});
+              }
+
+              public static float[] get(int entityId) {
+                  return SIZES.get(entityId);
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/example/puredevour/client/ScaledFangsRenderer.java << 'EOF'
+          package com.example.puredevour.client;
+
+          import com.mojang.blaze3d.vertex.PoseStack;
+          import net.minecraft.client.model.EvokerFangsModel;
+          import net.minecraft.client.model.geom.ModelLayers;
+          import net.minecraft.client.model.geom.ModelPart;
+          import net.minecraft.client.renderer.MultiBufferSource;
+          import net.minecraft.client.renderer.entity.EntityRendererProvider;
+          import net.minecraft.client.renderer.entity.EvokerFangsRenderer;
+          import net.minecraft.util.Mth;
+          import net.minecraft.world.entity.projectile.EvokerFangs;
+          import org.joml.Matrix4f;
+          import org.joml.Vector4f;
+
+          import java.lang.reflect.Field;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Map;
+
+          public class ScaledFangsRenderer extends EvokerFangsRenderer {
+
+              // 原版渲染器自己还会把尖牙模型再放大 2 倍
+              private static final float VANILLA_RENDER_SCALE = 2.0F;
+              // 包裹时额外留的余量，越大尖牙越宽松
+              private static final float MARGIN = 1.5F;
+
+              // 原版尖牙模型在渲染倍率 1 时的真实占地（宽, 高，单位格），启动时按模型几何量出来
+              private static volatile float[] baseSize;
+
+              public ScaledFangsRenderer(EntityRendererProvider.Context context) {
+                  super(context);
+                  if (baseSize == null) {
+                      baseSize = measureModelSize(context);
+                  }
+              }
+
+              @Override
+              public void render(EvokerFangs entity, float entityYaw, float partialTicks, PoseStack poseStack, MultiBufferSource buffer, int packedLight) {
+                  float scale = computeScale(entity);
+                  poseStack.pushPose();
+                  poseStack.scale(scale, scale, scale);
+                  super.render(entity, entityYaw, partialTicks, poseStack, buffer, packedLight);
+                  poseStack.popPose();
+              }
+
+              private static float computeScale(EvokerFangs entity) {
+                  float[] base = baseSize;
+                  float[] target = ClientFangsSize.get(entity.getId());
+                  float scale;
+                  if (target != null && base != null) {
+                      // 宽度、高度各算一遍所需倍率，取大的那个：水平和竖直方向都能把目标完整罩住
+                      scale = Math.max(target[0] / base[0], target[1] / base[1]) * MARGIN;
+                  } else {
+                      scale = entity.getPersistentData().getFloat("DevourScale");
+                      if (scale <= 0.0F) {
+                          scale = 1.0F;
+                      }
+                  }
+                  return Mth.clamp(scale, 0.6F, 64.0F);
+              }
+
+              // 量原版尖牙模型的包围盒（模型单位 16 像素 = 1 格），而不是只看实体的碰撞箱
+              private static float[] measureModelSize(EntityRendererProvider.Context context) {
+                  // 兜底值：约 1.25 格宽、1.75 格高（已包含原版 2 倍渲染缩放）
+                  float[] fallback = new float[]{1.25F, 1.75F};
+                  try {
+                      EvokerFangsModel<EvokerFangs> model = new EvokerFangsModel<>(context.bakeLayer(ModelLayers.EVOKER_FANGS));
+                      float[] box = new float[]{Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE};
+                      collectParts(model.root(), new PoseStack(), box);
+                      if (box[0] > box[3]) {
+                          return fallback;
+                      }
+                      float width = Math.max(box[3] - box[0], box[5] - box[2]) / 16.0F * VANILLA_RENDER_SCALE;
+                      float height = (box[4] - box[1]) / 16.0F * VANILLA_RENDER_SCALE;
+                      if (width <= 0.01F || height <= 0.01F) {
+                          return fallback;
+                      }
+                      return new float[]{width, height};
+                  } catch (Throwable t) {
+                      return fallback;
+                  }
+              }
+
+              private static void collectParts(ModelPart part, PoseStack pose, float[] box) throws Exception {
+                  pose.pushPose();
+                  part.translateAndRotate(pose);
+                  Matrix4f matrix = pose.last().pose();
+
+                  Field cubesField = ModelPart.class.getDeclaredField("cubes");
+                  cubesField.setAccessible(true);
+                  for (Object cubeObj : (List<?>) cubesField.get(part)) {
+                      ModelPart.Cube cube = (ModelPart.Cube) cubeObj;
+                      for (int i = 0; i < 8; i++) {
+                          float x = (i & 1) == 0 ? cube.minX : cube.maxX;
+                          float y = (i & 2) == 0 ? cube.minY : cube.maxY;
+                          float z = (i & 4) == 0 ? cube.minZ : cube.maxZ;
+                          Vector4f v = new Vector4f(x, y, z, 1.0F).mul(matrix);
+                          box[0] = Math.min(box[0], v.x);
+                          box[1] = Math.min(box[1], v.y);
+                          box[2] = Math.min(box[2], v.z);
+                          box[3] = Math.max(box[3], v.x);
+                          box[4] = Math.max(box[4], v.y);
+                          box[5] = Math.max(box[5], v.z);
+                      }
+                  }
+
+                  Field childrenField = ModelPart.class.getDeclaredField("children");
+                  childrenField.setAccessible(true);
+                  for (Object child : new ArrayList<>(((Map<?, ?>) childrenField.get(part)).values())) {
+                      collectParts((ModelPart) child, pose, box);
+                  }
+                  pose.popPose();
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/example/puredevour/client/ClientSetup.java << 'EOF'
+          package com.example.puredevour.client;
+
+          import com.example.puredevour.PureDevourMod;
+          import net.minecraft.world.entity.EntityType;
+          import net.neoforged.api.distmarker.Dist;
+          import net.neoforged.bus.api.SubscribeEvent;
+          import net.neoforged.fml.common.EventBusSubscriber;
+          import net.neoforged.neoforge.client.event.EntityRenderersEvent;
+
+          @EventBusSubscriber(modid = PureDevourMod.MODID, value = Dist.CLIENT, bus = EventBusSubscriber.Bus.MOD)
+          public class ClientSetup {
+              @SubscribeEvent
+              public static void onRegisterRenderers(EntityRenderersEvent.RegisterRenderers event) {
+                  event.registerEntityRenderer(EntityType.EVOKER_FANGS, ScaledFangsRenderer::new);
+              }
+          }
+          EOF
+
+          cat > src/main/resources/META-INF/neoforge.mods.toml << 'EOF'
+          modLoader="javafml"
+          loaderVersion="[4,)"
+          license="MIT"
+
+          [[mods]]
+          modId="puredevour"
+          version="1.0.5"
+          displayName="Pure Devour"
+          description='''8格准星召唤随体型缩放的幻魔者尖牙吞噬生物，回复3个鸡腿，饱食度满时转为等量饱和度，尖牙模型按目标体型等比放大到完全包裹目标并施加1秒缓慢5与1秒失明，不掉落物品。'''
+
+          [[dependencies.puredevour]]
+          modId="neoforge"
+          type="required"
+          versionRange="[21.1.0,)"
+          ordering="NONE"
+          side="BOTH"
+
+          [[dependencies.puredevour]]
+          modId="minecraft"
+          type="required"
+          versionRange="[1.21.1,1.22)"
+          ordering="NONE"
+          side="BOTH"
+          EOF
+
+          cat > src/main/resources/pack.mcmeta << 'EOF'
+          {
+            "pack": {
+              "description": "puredevour resources",
+              "pack_format": 34
+            }
+          }
+          EOF
+
+          cat > src/main/resources/assets/puredevour/lang/zh_cn.json << 'EOF'
+          {
+            "key.puredevour.devour": "吞噬技能（尖牙）",
+            "key.categories.puredevour": "纯吞噬模组"
+          }
+          EOF
+
+          cat > src/main/resources/assets/puredevour/lang/en_us.json << 'EOF'
+          {
+            "key.puredevour.devour": "Devour Skill (Fangs)",
+            "key.categories.puredevour": "Pure Devour"
+          }
+          EOF
+
+          gradle build --no-daemon
+
+      - name: Upload JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: puredevour-jar
+          path: puredevour/build/libs/*.jar
